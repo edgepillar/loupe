@@ -141,7 +141,7 @@ pub async fn list(
 }
 
 /// `PATCH /v1/repos/:id` — admin only. Toggles `disabled`, swaps the
-/// scan interval, or flips the verification flag. Each field is
+/// scan interval, scanner configuration, or flips the verification flag. Each field is
 /// independently optional; absent fields are left alone. The clone URL
 /// and reporting destination are intentionally not patchable — those
 /// would silently change where new findings get filed, so re-register
@@ -166,6 +166,7 @@ pub async fn update(
 		disabled: req.disabled,
 		scan_interval_seconds: req.scan_interval_seconds.map(|v| v as i64),
 		verification_enabled: req.verification_enabled,
+		scanner_config: req.scanner_config,
 		require_approval: if req.inherit_require_approval {
 			Some(None)
 		} else {

@@ -137,6 +137,7 @@ pub struct RepoUpdate {
 	pub disabled: Option<bool>,
 	pub scan_interval_seconds: Option<i64>,
 	pub verification_enabled: Option<bool>,
+	pub scanner_config: Option<serde_json::Value>,
 	pub require_approval: Option<Option<bool>>,
 }
 
@@ -144,6 +145,7 @@ pub fn update(conn: &Connection, id: i64, patch: &RepoUpdate, now: i64) -> rusql
 	if patch.disabled.is_none()
 		&& patch.scan_interval_seconds.is_none()
 		&& patch.verification_enabled.is_none()
+		&& patch.scanner_config.is_none()
 		&& patch.require_approval.is_none()
 	{
 		return Ok(get(conn, id)?.is_some());
@@ -165,6 +167,10 @@ pub fn update(conn: &Connection, id: i64, patch: &RepoUpdate, now: i64) -> rusql
 	if let Some(v) = patch.verification_enabled {
 		sets.push("verification_enabled = ?");
 		binds.push((v as i64).into());
+	}
+	if let Some(config) = &patch.scanner_config {
+		sets.push("scanner_config = ?");
+		binds.push(serde_json::to_string(config).expect("JSON values are serialisable").into());
 	}
 	if let Some(ra) = patch.require_approval {
 		match ra {
@@ -390,6 +396,9 @@ mod tests {
 						disabled: Some(false),
 						scan_interval_seconds: Some(7200),
 						verification_enabled: Some(true),
+						scanner_config: Some(serde_json::json!({
+							"extra_source_paths": ["Dockerfile"]
+						})),
 						require_approval: Some(Some(true)),
 					},
 					456,
@@ -401,6 +410,7 @@ mod tests {
 		assert_eq!(row.disabled_at, None);
 		assert_eq!(row.scan_interval_seconds, Some(7200));
 		assert!(row.verification_enabled);
+		assert_eq!(row.scanner_config, serde_json::json!({"extra_source_paths": ["Dockerfile"]}));
 		assert_eq!(row.require_approval, Some(true));
 
 		// Clearing require_approval drops back to "inherit".

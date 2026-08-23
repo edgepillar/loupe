@@ -101,7 +101,7 @@ pub struct SetRepoGithubReportingRequest {
 /// `disabled_at = now`; `disabled = Some(false)` clears it. The repo's
 /// reporting destination, clone URL, and PAT cannot be patched: those
 /// are register-time inputs, and changing them would silently affect
-/// where new findings get filed. Re-register the repo for that.
+/// where new findings get filed. Re-register the repo for those fields.
 ///
 /// `require_approval` is tri-state on the wire: omitted = leave the
 /// existing per-repo override alone; `Some(true)` / `Some(false)` =
@@ -117,6 +117,8 @@ pub struct UpdateRepoRequest {
 	pub scan_interval_seconds: Option<u64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub verification_enabled: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scanner_config: Option<serde_json::Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub require_approval: Option<bool>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -267,6 +269,19 @@ mod tests {
 		);
 		let back: RegisterRepoRequest = serde_json::from_str(&s).unwrap();
 		assert_eq!(back.verification_enabled, None);
+	}
+
+	#[test]
+	fn update_repo_request_round_trips_scanner_config() {
+		let req = UpdateRepoRequest {
+			protocol_version: PROTOCOL_VERSION,
+			scanner_config: Some(json!({"extra_source_paths": ["Dockerfile"]})),
+			..UpdateRepoRequest::default()
+		};
+		let serialized = serde_json::to_string(&req).unwrap();
+		let round_trip: UpdateRepoRequest = serde_json::from_str(&serialized).unwrap();
+		assert_eq!(round_trip, req);
+		assert!(serialized.contains("extra_source_paths"));
 	}
 
 	fn summary_with_reporting(reporting: Option<ReportingSummary>) -> RepoSummary {

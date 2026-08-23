@@ -355,6 +355,25 @@ loupectl repo list
 loupectl repo scan 1                 # one-shot scan of repo id 1
 ```
 
+Use `--scanner-config-file <path.json>` to attach a per-repo JSON
+configuration at registration time. The file must contain a JSON object;
+Loupe stores that object with the repo and passes it to each worker lease.
+For the LLM scanner, supported fields are `max_concurrent_files`,
+`max_file_bytes`, `per_request_timeout_seconds`, `include_extensions`,
+`exclude_path_substrings`, and `extra_source_paths`. The last field adds
+repository-relative files or directories to automatic source discovery.
+Directories still use the extension allowlist; explicitly named files do
+not, which makes it possible to include operational files such as
+`Dockerfile`. Absolute paths, `..` traversal, missing paths, and symlink
+targets outside the checked-out worktree are ignored.
+
+The scanner config is a stored snapshot; it does not follow later edits to
+the local JSON file. Reload a changed profile without losing scan history:
+
+```bash
+loupectl repo update <repo-id> --scanner-config-file <path.json>
+```
+
 Add `--verification-enabled` if this repo should route scan findings
 through verifier jobs before reporting. If the server-wide verification
 default is on, omit it to inherit the default, or pass
@@ -473,6 +492,7 @@ the first one already covered.
 loupectl repo update <id> --disable                  # pause scheduler
 loupectl repo update <id> --enable
 loupectl repo update <id> --interval 3600            # hourly
+loupectl repo update <id> --scanner-config-file profile.json
 loupectl repo update <id> --verification-enabled     # route via verify flow
 loupectl repo update <id> --no-verification          # skip verify; dispatch on insert
 loupectl repo update <id> --require-approval         # hold for human sign-off
