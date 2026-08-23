@@ -122,6 +122,10 @@ struct RepoUpdateArgs {
 	/// `--disable` if you want to stop scheduled scans.
 	#[arg(long)]
 	interval: Option<u64>,
+	/// Replace the per-repo scanner settings with the JSON object in
+	/// this file.
+	#[arg(long, value_name = "PATH")]
+	scanner_config_file: Option<PathBuf>,
 	/// Route findings through the verify flow before dispatching.
 	#[arg(long, conflicts_with = "no_verification")]
 	verification_enabled: bool,
@@ -151,6 +155,10 @@ struct RepoAddArgs {
 	branch: Option<String>,
 	#[arg(long)]
 	scan_interval_seconds: Option<u64>,
+	/// JSON file containing per-repo scanner settings. The parsed JSON
+	/// is stored with the repo and sent to workers with every lease.
+	#[arg(long, value_name = "PATH")]
+	scanner_config_file: Option<PathBuf>,
 	/// Owner of the tracker repo where findings get filed. Required
 	/// unless `--no-reporting` is set.
 	#[arg(long, required_unless_present = "no_reporting")]
@@ -516,6 +524,12 @@ fn url(base: &reqwest::Url, path: &str) -> reqwest::Url {
 }
 
 async fn repo_add(client: &reqwest::Client, base: &reqwest::Url, a: RepoAddArgs) -> Result<()> {
+	let scanner_config = a
+		.scanner_config_file
+		.as_deref()
+		.map(load_scanner_config)
+		.transpose()?
+		.unwrap_or(serde_json::Value::Null);
 	let require_approval = match (a.require_approval, a.no_require_approval) {
 		(true, false) => Some(true),
 		(false, true) => Some(false),
@@ -543,7 +557,7 @@ async fn repo_add(client: &reqwest::Client, base: &reqwest::Url, a: RepoAddArgs)
 		branch: a.branch,
 		scan_interval_seconds: a.scan_interval_seconds,
 		reporting,
-		scanner_config: serde_json::Value::Null,
+		scanner_config,
 		verification_enabled,
 		require_approval,
 	};
@@ -555,6 +569,17 @@ async fn repo_add(client: &reqwest::Client, base: &reqwest::Url, a: RepoAddArgs)
 	let body: RegisterRepoResponse = resp.json().await?;
 	println!("repo_id={}", body.repo_id);
 	Ok(())
+}
+
+fn load_scanner_config(path: &Path) -> Result<serde_json::Value> {
+	let raw = std::fs::read_to_string(path)
+		.with_context(|| format!("reading scanner config file {}", path.display()))?;
+	let value: serde_json::Value = serde_json::from_str(&raw)
+		.with_context(|| format!("parsing scanner config file {}", path.display()))?;
+	if !value.is_object() {
+		anyhow::bail!("scanner config file {} must contain a JSON object", path.display());
+	}
+	Ok(value)
 }
 
 async fn repo_list(
@@ -592,6 +617,7 @@ async fn repo_rm(client: &reqwest::Client, base: &reqwest::Url, id: i64) -> Resu
 async fn repo_update(
 	client: &reqwest::Client, base: &reqwest::Url, a: RepoUpdateArgs,
 ) -> Result<()> {
+	let scanner_config = a.scanner_config_file.as_deref().map(load_scanner_config).transpose()?;
 	let disabled = match (a.disable, a.enable) {
 		(true, false) => Some(true),
 		(false, true) => Some(false),
@@ -612,6 +638,7 @@ async fn repo_update(
 		disabled,
 		scan_interval_seconds: a.interval,
 		verification_enabled,
+		scanner_config,
 		require_approval,
 		inherit_require_approval: a.inherit_approval,
 	};
@@ -1108,6 +1135,61 @@ mod tests {
 		};
 		assert!(!args.verification_enabled);
 		assert!(args.no_verification);
+	}
+
+	#[test]
+	fn repo_add_accepts_a_scanner_config_file() {
+		let cli = Cli::try_parse_from([
+			"loupectl",
+			"--server-url",
+			"https://loupe.example:8443",
+			"repo",
+			"add",
+			"--clone-url",
+			"https://github.com/acme/widget.git",
+			"--scanner-config-file",
+			"profiles/widget.json",
+			"--no-reporting",
+		])
+		.unwrap();
+		let Cmd::Repo(RepoCmd::Add(args)) = cli.cmd else {
+			panic!("expected repo add command");
+		};
+		assert_eq!(args.scanner_config_file, Some(PathBuf::from("profiles/widget.json")));
+	}
+
+	#[test]
+	fn scanner_config_file_must_contain_a_json_object() {
+		let suffix =
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+		let path = std::env::temp_dir()
+			.join(format!("loupectl-scanner-config-{}-{suffix}.json", std::process::id()));
+		std::fs::write(&path, "[]\n").unwrap();
+
+		let error = load_scanner_config(&path).unwrap_err();
+		std::fs::remove_file(&path).unwrap();
+
+		assert!(error.to_string().contains("must contain a JSON object"));
+	}
+
+	#[test]
+	fn repo_update_accepts_a_scanner_config_file() {
+		let cli = Cli::try_parse_from([
+			"loupectl",
+			"--server-url",
+			"https://loupe.example:8443",
+			"repo",
+			"update",
+			"7",
+			"--scanner-config-file",
+			"profiles/widget.json",
+		])
+		.unwrap();
+		let Cmd::Repo(RepoCmd::Update(args)) = cli.cmd else {
+			panic!("expected repo update command");
+		};
+		assert_eq!(args.id, 7);
+		assert_eq!(args.scanner_config_file, Some(PathBuf::from("profiles/widget.json")));
 	}
 
 	#[test]

@@ -463,6 +463,7 @@ impl Default for WorkerConfig {
 				per_request_timeout: DEFAULT_REQUEST_TIMEOUT,
 				include_extensions: scanner_defaults.include_extensions,
 				exclude_path_substrings: scanner_defaults.exclude_path_substrings,
+				extra_source_paths: scanner_defaults.extra_source_paths,
 			},
 			bkb: BkbConfig { api_url: DEFAULT_BKB_API_URL.to_owned() },
 		}

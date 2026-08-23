@@ -9,7 +9,7 @@ use std::sync::Arc;
 use loupe_core::ReportingDestination;
 use loupe_proto::{
 	ListReposResponse, RegisterRepoRequest, ReportingSetup, ReportingSummary, RotateRepoPatRequest,
-	SetRepoGithubReportingRequest, PROTOCOL_VERSION,
+	SetRepoGithubReportingRequest, UpdateRepoRequest, PROTOCOL_VERSION,
 };
 use loupe_server::init::run_init;
 use loupe_server::{serve, AppState, Config};
@@ -315,6 +315,43 @@ async fn repo_registration_inherits_verification_default_unless_pinned() {
 	let pinned = body.repos.iter().find(|repo| repo.repo == "pinned").expect("pinned repo listed");
 	assert!(inherited.verification_enabled);
 	assert!(!pinned.verification_enabled);
+
+	f.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_can_update_a_repo_scanner_config() {
+	let f = bring_up().await;
+	let admin = admin_client(&f.ca_cert_pem, &f.admin_cert_pem, &f.admin_key_pem, f.addr);
+	let repo_id = create_repo(&admin, ReportingSetup::Manual).await;
+	let scanner_config = serde_json::json!({
+		"include_extensions": ["ts", "tsx"],
+		"extra_source_paths": ["Dockerfile"]
+	});
+	let req = UpdateRepoRequest {
+		protocol_version: PROTOCOL_VERSION,
+		scanner_config: Some(scanner_config.clone()),
+		..UpdateRepoRequest::default()
+	};
+
+	let resp = admin
+		.patch(format!("https://loupe-server/v1/repos/{repo_id}"))
+		.json(&req)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), 204, "update scanner config: {}", resp.status());
+
+	let stored: String =
+		f.db.with_conn(|connection| {
+			Ok(connection.query_row(
+				"SELECT scanner_config FROM registered_repos WHERE id = ?1",
+				[repo_id],
+				|row| row.get(0),
+			)?)
+		})
+		.unwrap();
+	assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap(), scanner_config);
 
 	f.handle.shutdown().await;
 }

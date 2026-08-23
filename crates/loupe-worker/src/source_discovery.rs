@@ -33,6 +33,12 @@ pub struct ScannerConfig {
 	/// output directories. Legacy custom strings still match as path
 	/// substrings, except `/name` matches an exact component.
 	pub exclude_path_substrings: Vec<String>,
+	/// Additional repository-relative files or directories to scan.
+	/// Directories still honour `include_extensions`; explicitly named
+	/// files are accepted regardless of extension so operators can add
+	/// files such as `Dockerfile` and `Caddyfile`. Paths are constrained
+	/// to the checked-out worktree.
+	pub extra_source_paths: Vec<String>,
 }
 
 impl Default for ScannerConfig {
@@ -43,6 +49,7 @@ impl Default for ScannerConfig {
 			per_request_timeout: DEFAULT_REQUEST_TIMEOUT,
 			include_extensions: default_extensions(),
 			exclude_path_substrings: default_excludes(),
+			extra_source_paths: Vec::new(),
 		}
 	}
 }
@@ -65,6 +72,7 @@ pub struct ScannerConfigPatch {
 	pub per_request_timeout_seconds: Option<u64>,
 	pub include_extensions: Option<Vec<String>>,
 	pub exclude_path_substrings: Option<Vec<String>>,
+	pub extra_source_paths: Option<Vec<String>>,
 }
 
 impl ScannerConfig {
@@ -83,6 +91,9 @@ impl ScannerConfig {
 		}
 		if let Some(v) = p.exclude_path_substrings {
 			self.exclude_path_substrings = v;
+		}
+		if let Some(v) = p.extra_source_paths {
+			self.extra_source_paths = v;
 		}
 	}
 }
@@ -165,11 +176,14 @@ pub(crate) fn walk_source_files(workdir: &Path, cfg: &ScannerConfig) -> Vec<Path
 	let roots = discover_roots(workdir, cfg);
 	let mut out = Vec::new();
 
-	if roots.roots.is_empty() && roots.files.is_empty() {
+	if roots.roots.is_empty() && roots.files.is_empty() && roots.explicit_files.is_empty() {
 		collect_from_root(workdir, cfg, &mut out);
 	} else {
 		for file in roots.files {
 			collect_file(&file, cfg, &mut out);
+		}
+		for file in roots.explicit_files {
+			collect_explicit_file(&file, cfg, &mut out);
 		}
 		for root in roots.roots {
 			collect_from_root(&root, cfg, &mut out);
@@ -185,6 +199,7 @@ pub(crate) fn walk_source_files(workdir: &Path, cfg: &ScannerConfig) -> Vec<Path
 struct DiscoveryRoots {
 	roots: Vec<PathBuf>,
 	files: Vec<PathBuf>,
+	explicit_files: Vec<PathBuf>,
 }
 
 fn discover_roots(workdir: &Path, cfg: &ScannerConfig) -> DiscoveryRoots {
@@ -192,11 +207,50 @@ fn discover_roots(workdir: &Path, cfg: &ScannerConfig) -> DiscoveryRoots {
 	add_cargo_roots(workdir, cfg, &mut roots);
 	add_marker_roots(workdir, cfg, &mut roots);
 	add_dotnet_roots(workdir, cfg, &mut roots);
+	add_configured_paths(workdir, cfg, &mut roots);
 	roots.roots.sort();
 	roots.roots.dedup();
 	roots.files.sort();
 	roots.files.dedup();
+	roots.explicit_files.sort();
+	roots.explicit_files.dedup();
 	roots
+}
+
+fn add_configured_paths(workdir: &Path, cfg: &ScannerConfig, roots: &mut DiscoveryRoots) {
+	let Ok(canonical_workdir) = std::fs::canonicalize(workdir) else {
+		tracing::warn!(path = %workdir.display(), "cannot resolve scanner worktree");
+		return;
+	};
+
+	for configured in &cfg.extra_source_paths {
+		let relative = Path::new(configured);
+		if configured.trim().is_empty()
+			|| relative.is_absolute()
+			|| !relative
+				.components()
+				.all(|component| matches!(component, std::path::Component::Normal(_)))
+		{
+			tracing::warn!(path = %configured, "ignoring invalid extra_source_paths entry");
+			continue;
+		}
+
+		let candidate = workdir.join(relative);
+		let Ok(canonical_candidate) = std::fs::canonicalize(&candidate) else {
+			tracing::warn!(path = %configured, "extra_source_paths entry does not exist");
+			continue;
+		};
+		if !canonical_candidate.starts_with(&canonical_workdir) {
+			tracing::warn!(path = %configured, "extra_source_paths entry escapes the worktree");
+			continue;
+		}
+
+		if candidate.is_dir() {
+			roots.roots.push(candidate);
+		} else if candidate.is_file() {
+			roots.explicit_files.push(candidate);
+		}
+	}
 }
 
 fn add_cargo_roots(workdir: &Path, cfg: &ScannerConfig, roots: &mut DiscoveryRoots) {
@@ -375,6 +429,10 @@ fn collect_file(path: &Path, cfg: &ScannerConfig, out: &mut Vec<PathBuf>) {
 	if !has_allowed_extension(path, &cfg.include_extensions) {
 		return;
 	}
+	collect_explicit_file(path, cfg, out);
+}
+
+fn collect_explicit_file(path: &Path, cfg: &ScannerConfig, out: &mut Vec<PathBuf>) {
 	if is_excluded_path(path, &cfg.exclude_path_substrings) {
 		return;
 	}
@@ -510,11 +568,53 @@ mod tests {
 	fn patch_overrides_only_the_fields_present() {
 		let mut cfg = ScannerConfig::default();
 		let original_excludes = cfg.exclude_path_substrings.clone();
-		let patch: ScannerConfigPatch =
-			serde_json::from_str(r#"{"include_extensions":["c","h"]}"#).unwrap();
+		let patch: ScannerConfigPatch = serde_json::from_str(
+			r#"{"include_extensions":["c","h"],"extra_source_paths":["ops/Dockerfile"]}"#,
+		)
+		.unwrap();
 		cfg.apply_patch(patch);
 		assert_eq!(cfg.include_extensions, vec!["c".to_owned(), "h".to_owned()]);
 		assert_eq!(cfg.exclude_path_substrings, original_excludes);
+		assert_eq!(cfg.extra_source_paths, vec!["ops/Dockerfile".to_owned()]);
+	}
+
+	#[test]
+	fn configured_paths_augment_project_roots_and_allow_extensionless_files() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("package.json"), "{}\n").unwrap();
+		std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+		std::fs::write(tmp.path().join("src/index.ts"), "// app\n").unwrap();
+		std::fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+		std::fs::write(tmp.path().join("scripts/devnet.mjs"), "// operator script\n").unwrap();
+		std::fs::write(tmp.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+
+		let cfg = ScannerConfig {
+			extra_source_paths: vec!["scripts".into(), "Dockerfile".into()],
+			..ScannerConfig::default()
+		};
+		let names = rel_names(tmp.path(), walk_source_files(tmp.path(), &cfg));
+
+		for expected in ["src/index.ts", "scripts/devnet.mjs", "Dockerfile"] {
+			assert!(names.iter().any(|name| name == expected), "missing {expected} in {names:?}");
+		}
+	}
+
+	#[test]
+	fn configured_paths_cannot_escape_the_worktree() {
+		let tmp = tempfile::tempdir().unwrap();
+		let repo = tmp.path().join("repo");
+		std::fs::create_dir_all(repo.join("src")).unwrap();
+		std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+		std::fs::write(repo.join("src/index.ts"), "// app\n").unwrap();
+		std::fs::write(tmp.path().join("outside.ts"), "// must not scan\n").unwrap();
+
+		let cfg = ScannerConfig {
+			extra_source_paths: vec!["../outside.ts".into()],
+			..ScannerConfig::default()
+		};
+		let names = rel_names(&repo, walk_source_files(&repo, &cfg));
+
+		assert_eq!(names, vec!["src/index.ts"]);
 	}
 
 	#[test]
